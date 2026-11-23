@@ -194,8 +194,13 @@ def companion_tables(passages: list) -> list:
             want.setdefault((did, m.group(1).strip().lower()), rank)
     if not want:
         return []
-    have = " ".join(str(p.get("chunk_text") or "")[:300].lower() for p in passages
-                    if p.get("store_type") == "table" or str(p.get("chunk_text") or "").lstrip().startswith("{"))
+    # Tables already returned, PER DOCUMENT (23 Nov 2026: one shared string let a same-titled table of
+    # another report block this report's table — Q19 lost its "Variance against plan" figures).
+    have: dict = {}
+    for p in passages:
+        if p.get("store_type") == "table" or str(p.get("chunk_text") or "").lstrip().startswith("{"):
+            have[p.get("document_id")] = have.get(p.get("document_id"), "") + " " + \
+                str(p.get("chunk_text") or "")[:300].lower()
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute("""
@@ -209,7 +214,7 @@ def companion_tables(passages: list) -> list:
     picks = []
     for name, page, title, structured, did in rows:
         t = (title or "").strip().lower()
-        if not t or t in have:
+        if not t or t in have.get(did, ""):
             continue
         rank = want.get((did, t))
         if rank is None:
@@ -232,10 +237,195 @@ def companion_tables(passages: list) -> list:
     return out
 
 
+# ── figure tables ──────────────────────────────────────────────────────────
+
+FIGURE_TABLES_MAX = settings.RETRIEVE_FIGURE_TABLES_MAX
+_FIGURE_CUE = re.compile(
+    r"\b(actual|plan|target|variance|prior[- ]period|prior[- ]year|kpi|indicator|ratio|book-to-bill|share|"
+    r"percentage|percent|margin|revenue|bookings?|backlog|asp|selling price|on-time|inventory weeks|weeks of|"
+    r"credit (?:limit|terms)|how many|what (?:was|were|is|are) the)\b", re.I)
+_STOP = set("the and for with what which was were are its this that from into than over under each per "
+            "report reported state stated show shows include including compare their there have has".split())
+
+
+def _qwords(text: str) -> set:
+    words = re.findall(r"[a-z][a-z0-9\-]{2,}", (text or "").lower())
+    return {w for w in words if w not in _STOP and not re.fullmatch(r"(q[1-4]|fy\d+|h[12]|\d+)", w)}
+
+
+def _table_words(title: str, structured) -> set:
+    """Words of a table's title, column headers and first-column row labels."""
+    words = _qwords(title or "")
+    try:
+        obj = json.loads(structured) if isinstance(structured, str) else structured
+        if isinstance(obj, dict) and isinstance(obj.get("structured_content"), dict) and "rows" not in obj:
+            obj = obj["structured_content"]
+        if isinstance(obj, dict):
+            for h in obj.get("headers") or []:
+                words |= _qwords(str(h))
+            for r in obj.get("rows") or []:
+                if isinstance(r, list) and r:
+                    words |= _qwords(str(r[0]))
+    except Exception:
+        pass
+    return words
+
+
+def figure_tables(prompt: str, passages: list) -> list:
+    """23 Nov 2026 (fix 4): a figure question ("Q2 2025 gross margin actual, plan, variance") often gets
+    the right report's TEXT but not the table holding the numbers. For the top documents of the hits,
+    add the table whose title, headers and row labels share the most words with the question — when it
+    is not returned yet. Same documents only."""
+    if FIGURE_TABLES_MAX <= 0 or not _FIGURE_CUE.search(prompt or ""):
+        return []
+    q = _qwords(prompt)
+    if len(q) < 2:
+        return []
+    top_docs, first_rank = [], {}
+    for rank, p in enumerate(passages):
+        did = p.get("document_id")
+        if did and p.get("store_type") != "graph" and did not in first_rank:
+            first_rank[did] = rank
+            top_docs.append(did)
+        if len(top_docs) >= 2:
+            break
+    if not top_docs:
+        return []
+    have = {(p.get("document_id"), (str(p.get("section_title") or "")).strip().lower()) for p in passages}
+    have_text: dict = {}
+    for p in passages:
+        have_text[p.get("document_id")] = have_text.get(p.get("document_id"), "") + " " + \
+            str(p.get("chunk_text") or "")[:300].lower()
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT d.original_filename, t.page_number, t.table_title,
+                       coalesce(t.json_data::text, t.structured_content::text), t.document_id::text
+                FROM table_store t JOIN document_registry d ON d.id = t.document_id
+                WHERE t.document_id = ANY(CAST(%s AS uuid[])) AND d.is_active AND d.status = 'completed'
+                  AND coalesce(t.is_active, true)""", (top_docs,))
+            rows = cur.fetchall()
+    best: dict = {}
+    for name, page, title, structured, did in rows:
+        t = (title or "").strip().lower()
+        if not structured or (did, t) in have or (t and t in have_text.get(did, "")):
+            continue
+        score = len(q & _table_words(title, structured))
+        if score >= 2 and score > best.get(did, (0,))[0]:
+            best[did] = (score, name, page, title, structured)
+    out, total = [], 0
+    for did in top_docs:
+        if did not in best or len(out) >= FIGURE_TABLES_MAX:
+            continue
+        _s, name, page, title, structured = best[did]
+        body = table_passage(structured, title)
+        if not body or total + len(body) > COMPANION_MAX_CHARS:
+            continue
+        total += len(body)
+        out.append({"document_id": did, "document_name": name, "page_number": page, "chunk_text": body,
+                    "score": None, "store_type": "table", "section_title": title,
+                    "added": "figure_table", "_after": first_rank[did]})
+    return out
+
+
 def insert_after_callers(passages: list, extra: list) -> list:
     """Each added table goes right after the passage that called for it."""
     out = list(passages)
     for e in sorted(extra, key=lambda x: x.get("_after", len(out)), reverse=True):
         pos = min(int(e.pop("_after", len(out))) + 1, len(out))
         out.insert(pos, e)
+    return out
+
+
+# ── exact ids (fix 5, 23 Nov 2026) ─────────────────────────────────────────
+# Keyword and vector search treat "PRD-PC-7240" as ordinary words: in look-alike log chunks the passage
+# holding the id often ranks below the cut, and the picker can choose another report of the same month
+# that mentions the id only in passing. The id itself is the strongest signal the question gives.
+EXACT_ID_MAX_DOCS = settings.RETRIEVE_EXACT_ID_MAX_DOCS
+EXACT_ID_MAX_PASSAGES = settings.RETRIEVE_EXACT_ID_MAX_PASSAGES
+
+
+def _id_like(ids: list) -> list:
+    # ids are letters, digits and hyphens only (doc_scope._ID_RE): no LIKE wildcards to escape
+    return ["%" + i + "%" for i in ids if re.fullmatch(r"[A-Za-z0-9-]+", i)]
+
+
+def exact_id_documents(ids: list, allowed: list, periods: list) -> list:
+    """Allowed documents whose name or passages hold one of the ids; with a period in the question,
+    only documents tagged with it. [] when none, or when more than EXACT_ID_MAX_DOCS (the id is too
+    common to point at a document)."""
+    if not ids or not allowed or EXACT_ID_MAX_DOCS <= 0:
+        return []
+    pats = _id_like(ids)
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT d.id::text, coalesce(d.doc_metadata -> 'periods', '[]'::jsonb), d.original_filename
+                FROM document_registry d
+                WHERE d.id = ANY(CAST(%s AS uuid[])) AND d.is_active AND d.status = 'completed'
+                  AND (d.original_filename ILIKE ANY(%s)
+                       OR EXISTS (SELECT 1 FROM vector_store v WHERE v.document_id = d.id
+                                  AND v.chunk_text ILIKE ANY(%s))
+                       OR EXISTS (SELECT 1 FROM table_chunk_store t WHERE t.document_id = d.id
+                                  AND (t.serialized_text ILIKE ANY(%s) OR t.structured_content ILIKE ANY(%s))))""",
+                (list(allowed), pats, pats, pats, pats))
+            rows = cur.fetchall()
+    if periods:
+        from app.services.scope.doc_picker import _name_periods
+        want = set(periods)
+        rows = [r for r in rows if want & (set(r[1] or []) | _name_periods(r[2] or ""))]
+    if len(rows) > EXACT_ID_MAX_DOCS:
+        return []
+    return [r[0] for r in rows]
+
+
+def exact_id_passages(ids: list, doc_ids: list, prefer: list, have: list) -> list:
+    """Text passages and tables of the documents that hold one of the ids, preferred documents first.
+    Passages already returned (same document, same text) are skipped."""
+    if not ids or not doc_ids or EXACT_ID_MAX_PASSAGES <= 0:
+        return []
+    pats = _id_like(ids)
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT d.id::text, d.original_filename, v.page_number, v.chunk_text, NULL, NULL, 0,
+                       coalesce(v.chunk_index, 0)
+                FROM vector_store v JOIN document_registry d ON d.id = v.document_id
+                WHERE v.document_id = ANY(CAST(%s AS uuid[])) AND d.is_active AND d.status = 'completed'
+                  AND v.chunk_text ILIKE ANY(%s)
+                UNION ALL
+                SELECT DISTINCT ON (t.id) d.id::text, d.original_filename, t.page_number, NULL,
+                       coalesce(t.json_data::text, t.structured_content::text), t.table_title, 1,
+                       coalesce(t.table_index, 0)
+                FROM table_chunk_store c JOIN table_store t ON t.id = c.table_id
+                     JOIN document_registry d ON d.id = c.document_id
+                WHERE c.document_id = ANY(CAST(%s AS uuid[])) AND d.is_active AND d.status = 'completed'
+                  AND coalesce(t.is_active, true)
+                  AND (c.serialized_text ILIKE ANY(%s) OR c.structured_content ILIKE ANY(%s))""",
+                (list(doc_ids), pats, list(doc_ids), pats, pats))
+            rows = cur.fetchall()
+    pref = {d: i for i, d in enumerate(prefer or [])}
+    rows.sort(key=lambda r: (pref.get(r[0], len(pref)), r[6], r[2] if r[2] is not None else 10_000, r[7]))
+    seen = {(p.get("document_id"), str(p.get("chunk_text") or "")[:200]) for p in have}
+    seen_tables = {(p.get("document_id"), (p.get("section_title") or "").strip().lower())
+                   for p in have if p.get("store_type") == "table"}
+    out, total = [], 0
+    for did, name, page, text, structured, title, kind, _idx in rows:
+        if kind == 1:
+            if (did, (title or "").strip().lower()) in seen_tables:
+                continue
+            body = table_passage(structured, title)
+        else:
+            body = text or ""
+        if not body.strip() or (did, body[:200]) in seen:
+            continue
+        if total + len(body) > COMPANION_MAX_CHARS:
+            continue
+        total += len(body)
+        seen.add((did, body[:200]))
+        out.append({"document_id": did, "document_name": name, "page_number": page, "chunk_text": body,
+                    "score": None, "store_type": "table" if kind == 1 else "vector",
+                    "section_title": title if kind == 1 else None, "added": "exact_id"})
+        if len(out) >= EXACT_ID_MAX_PASSAGES:
+            break
     return out

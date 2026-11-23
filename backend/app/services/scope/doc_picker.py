@@ -114,8 +114,30 @@ def _load_cards(doc_ids: list) -> dict:
     return out
 
 
+def _light_ranked_chunks(prompt: str, allowed: list) -> list:
+    """Plain hybrid search (meaning + keywords) over the allowed documents, reranked.
+    No query rewording, graph expansion or sufficiency check, so no model call."""
+    from app.api.routes.query import _rank_chunks
+    from app.services import hybrid_search_service
+    retrieved = hybrid_search_service.hybrid_retrieve(
+        query=prompt, document_id=list(allowed), top_k_per_store=_SEARCH_K)
+    ranked, _pool = _rank_chunks(prompt, retrieved, top_k=max(_SEARCH_K, 40), use_reranker=True)
+    return ranked
+
+
 async def _search_ranked_docs(prompt: str, allowed: list) -> list:
     """Document ids in the order the search ranks their best passage (one retrieve-only query)."""
+    if settings.DOC_PICKER_LIGHT_SEARCH:
+        import asyncio
+        _t = time.time()
+        chunks = await asyncio.to_thread(_light_ranked_chunks, prompt, allowed)
+        seen = []
+        for c in chunks:
+            d = c.document_id
+            if d and d != "knowledge-graph" and d not in seen:
+                seen.append(d)
+        logger.info("doc_picker light search: %.2fs, %d docs", time.time() - _t, len(seen))
+        return seen
     from app.api.routes.query import QueryRequest, query_documents
     res = await query_documents(QueryRequest(query=prompt, top_k=_SEARCH_K, synthesize=False,
                                              use_reranker=True, allowed_doc_ids=list(allowed)))
@@ -230,6 +252,55 @@ def _with_copies(picked: list, all_docs: list, prompt: str = "") -> list:
                      and (_copy_stem(d["original_filename"]) in stems or family_of(d) in fams)]
 
 
+def _name_periods(filename: str) -> set:
+    """Periods a file name carries, with each month also counted in its quarter ('May_2026' → 2026-05, 2026-Q2)."""
+    stem = re.sub(r"\.[a-z0-9]{2,5}$", "", filename, flags=re.I)
+    out = set(periods_in(stem))
+    # ISO dates ('Error_Log_2025-08-23') carry their month (23 Nov 2026, fix 5)
+    for y, mo in re.findall(r"(?<!\d)((?:19|20)\d{2})-(0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?!\d)", stem):
+        out.add(f"{y}-{mo}")
+    for p in list(out):
+        m = re.fullmatch(r"(\d{4})-(\d{2})", p)
+        if m:
+            out.add(f"{m.group(1)}-Q{(int(m.group(2)) - 1) // 3 + 1}")
+    return out
+
+
+def _period_only_scope(prompt: str, rules: Optional[dict], by_id: dict, picked: list, asked: list,
+                       named_ids: set, base: dict) -> Optional[dict]:
+    """Fix 1 (23 Nov 2026): the question names a period but no report ("Compare Q2 2026 book-to-bill with
+    prior period and target"). Several different reports cover that period, and the model guessed one —
+    often the wrong one (40-question test: 7 of 9 misses). Do not guess: search across every report of that
+    period and return the report families as choices. The model's pick is kept only when the picked report
+    is one the question names (name words match). Returns None when the rule does not apply."""
+    if not settings.DOC_PICKER_PERIOD_SEARCH_ALL or across_documents(prompt):
+        return None
+    applied = [str(a) for a in (rules or {}).get("applied") or []]
+    if not applied or not all(a.startswith("period ") for a in applied):
+        return None
+    period_docs = [by_id[i] for i in (rules or {}).get("doc_ids") or [] if i in by_id]
+    # Keep the documents whose FILE NAME carries the period (the reports about it). A policy, SOP or
+    # agreement that only mentions the period in its text would crowd the few hits returned.
+    want = set(periods_in(prompt))
+    titled = [d for d in period_docs if want & _name_periods(d.get("original_filename") or "")]
+    period_docs = titled or period_docs
+    fams = list(dict.fromkeys(family_of(d) for d in period_docs))
+    if len(fams) < 2:
+        return None
+    if picked and all(d["id"] in named_ids for d in picked):
+        return None
+    # the model's own suggestions first, then the other reports of the period
+    first = list(dict.fromkeys(family_of(d) for d in picked + asked))
+    order = [f for f in first if f in fams] + [f for f in fams if f not in first]
+    logger.info("doc_picker: period-only question, %d reports in %d families — searching all of them",
+                len(period_docs), len(fams))
+    return {**base, "doc_ids": [d["id"] for d in period_docs],
+            "applied": [applied[0] + f" ({len(period_docs)} reports, none named)"],
+            "documents": [d["original_filename"] for d in period_docs][:20], "family": None,
+            "choices": [{"label": f, "documents": sum(1 for d in period_docs if family_of(d) == f)}
+                        for f in order[:6]]}
+
+
 async def pick(prompt: str, allowed: Optional[list], rules: Optional[dict], aria_files: Optional[list] = None,
                chat_pref: Optional[str] = None) -> Optional[dict]:
     """A doc_scope-shaped result chosen by the model, or None (keep the rules' result)."""
@@ -250,7 +321,8 @@ async def pick(prompt: str, allowed: Optional[list], rules: Optional[dict], aria
         _add([d["id"] for d in docs if d["original_filename"].lower() in aria])
         if chat_pref:
             _add([d["id"] for d in docs if _topic_overlap(chat_pref, d)][:4])
-        _add([d["id"] for d in name_matches(prompt, docs)])
+        named_ids = {d["id"] for d in name_matches(prompt, docs)}
+        _add([d["id"] for d in docs if d["id"] in named_ids])
         try:
             _add(await _search_ranked_docs(prompt, allowed))
         except Exception as e:
@@ -275,6 +347,9 @@ async def pick(prompt: str, allowed: Optional[list], rules: Optional[dict], aria
                 [d["original_filename"] for d in picked], [d["original_filename"] for d in asked], ans["reason"])
     base = {"fallbacks": [], "picker": {"candidates": [c["original_filename"] for c in cards],
                                          "reason": ans["reason"]}}
+    period_scope = _period_only_scope(prompt, rules, by_id, picked, asked, named_ids, base)
+    if period_scope is not None:
+        return period_scope
     # Several DIFFERENT reports picked for a question that does not ask across reports = the model could
     # not tell which one is meant (13 Nov 2026, quick check H7: "For Q1 2024, compare bookings … with
     # their targets" → four Q1 2024 reports picked, figures mixed). Ask instead. Copies and editions of

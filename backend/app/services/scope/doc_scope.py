@@ -161,7 +161,7 @@ def named_documents(prompt: str, docs: list) -> list:
         if hits >= _NAME_MIN_WORDS and share >= _NAME_MIN_SHARE:
             scored.append((share, hits, d))
     if not scored:
-        return _named_by_proper_name(prompt, docs)
+        return _named_by_proper_name(prompt, docs) or _named_by_acronym(prompt, docs)
     best = max((s, h) for s, h, _ in scored)
     return [d for s, h, d in scored if (s, h) == best]
 
@@ -174,6 +174,11 @@ def named_documents(prompt: str, docs: list) -> list:
 _TYPE_WORDS = {"sop", "sops", "procedure", "procedures", "policy", "policies", "report", "reports", "invoice",
                "invoices", "agreement", "agreements", "contract", "contracts", "knowledge", "base"}
 _PROPER_MIN_LEN = 4
+# Company-form words name no one company: "Yamabuki Kabushiki Kaisha" must not pick the Aomori Seiki
+# Kabushiki Kaisha agreement (23 Nov 2026).
+_ORG_WORDS = {"kabushiki", "kaisha", "limited", "private", "industries", "technologies", "technology",
+              "systems", "electronics", "electric", "corporation", "company", "group", "holdings",
+              "trading", "gmbh", "enterprises", "solutions", "international"}
 
 
 def _proper_words(prompt: str) -> list:
@@ -181,7 +186,7 @@ def _proper_words(prompt: str) -> list:
     out = []
     for m in re.finditer(r"(?<![.!?:]\s)(?<!^)\b([A-Z][a-z][A-Za-z0-9]+)", prompt or ""):
         w = m.group(1).lower()
-        if (len(w) >= _PROPER_MIN_LEN and w not in _NAME_STOP and w not in _TYPE_WORDS
+        if (len(w) >= _PROPER_MIN_LEN and w not in _NAME_STOP and w not in _TYPE_WORDS and w not in _ORG_WORDS
                 and w not in _GENERIC_KIND and w not in _REPORT_KIND and not _PERIOD_WORD.fullmatch(w)):
             out.append(w)
     return list(dict.fromkeys(out))
@@ -208,6 +213,41 @@ def _named_by_proper_name(prompt: str, docs: list) -> list:
             return hit
     return []
 
+
+
+# One acronym (23 Nov 2026, standalone RAG eval Q27): "the February 2026 POSC report" names the POSC
+# Claim Reconciliation report, but the two-word rule needs 2 name words and the proper-name rule needs
+# a capitalised word of a company / id document. An ALL-CAPS word of 3+ letters the question writes,
+# found in the names of only ONE report family, names that family (every year of it; the period
+# filter then picks the year). Generic words (types, kinds, periods, ids like Q1/FY) never count.
+_ACRONYM_MIN_LEN = 3
+
+
+def _acronyms(prompt: str) -> list:
+    out = []
+    for m in re.finditer(r"\b([A-Z]{%d,}[0-9]*)\b" % _ACRONYM_MIN_LEN, prompt or ""):
+        w = m.group(1).lower()
+        if (w not in _NAME_STOP and w not in _TYPE_WORDS and w not in _GENERIC_KIND
+                and w not in _REPORT_KIND and not _PERIOD_WORD.fullmatch(w)):
+            out.append(w)
+    return list(dict.fromkeys(out))
+
+
+def _named_by_acronym(prompt: str, docs: list) -> list:
+    found = {}
+    for w in _acronyms(prompt):
+        hit = [d for d in docs if w in set(_name_words(d.get("original_filename") or ""))]
+        if hit and len({family_of(d) for d in hit}) == 1:
+            found[w] = hit
+    if len({family_of(h[0]) for h in found.values()}) == 1:
+        return next(iter(found.values()))
+    # Several acronyms name different reports ("What RMA was raised in the POSC report"): only the one
+    # written right before a document word names the report; none = no pick.
+    for w, hit in found.items():
+        if re.search(r"\b%s\s+(?:report|document|file|summary|analysis|reconciliation)\b" % re.escape(w),
+                     prompt or "", re.I):
+            return hit
+    return []
 
 # ── matching ──────────────────────────────────────────────────────────────────
 

@@ -268,8 +268,14 @@ def graph_expanded_chunks(
     max_related_docs: Optional[int] = None,
     per_doc_top_k: Optional[int] = None,
     max_hops: Optional[int] = None,
+    allowed_doc_ids=None,
 ) -> list:
     """Multi-hop expansion to documents CONNECTED via shared entities.
+
+    allowed_doc_ids (list/tuple/set): the caller's document scope. Related documents
+    outside it are never pulled in (23 Nov 2026: without this check the expansion
+    returned passages from any document in the graph, across API-key collections).
+    None = no restriction (unscoped admin callers only).
 
     Each hop mines entities from the query (hop 1 only) AND from the text of
     chunks discovered so far (every hop) — so an entity that only appears in a
@@ -314,6 +320,12 @@ def graph_expanded_chunks(
                     names.append(e["name"])
         return names
 
+    scope = None
+    if allowed_doc_ids is not None:
+        scope = {str(i) for i in allowed_doc_ids}
+        if not scope:
+            return []
+
     try:
         graph_up = graph_service.is_available()
         for hop in range(max_hops):
@@ -328,7 +340,7 @@ def graph_expanded_chunks(
             if graph_up:
                 related = [
                     d for d in graph_service.related_documents(entity_names, limit=max_related_docs)
-                    if d not in present_docs
+                    if d not in present_docs and (scope is None or str(d) in scope)
                 ]
                 for doc_id in related:
                     # use_intent=False: we already know which doc to pull from.
@@ -353,6 +365,7 @@ def graph_expanded_chunks(
                 doc_chunks = retrieve(
                     entity_query,
                     document_types=document_types,
+                    document_id=sorted(scope) if scope is not None else None,
                     top_k_per_store=per_doc_top_k,
                     use_intent=False,
                 )

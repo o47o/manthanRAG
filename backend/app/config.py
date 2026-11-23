@@ -44,10 +44,24 @@ class Settings(BaseSettings):
     # Tables added next to the passage that refers to them
     RETRIEVE_COMPANION_MAX_TABLES: int = 3
     RETRIEVE_COMPANION_MAX_CHARS: int = 9000
+    # Figure questions: add the best-matching table of the top 2 documents when not returned (0 = off).
+    RETRIEVE_FIGURE_TABLES_MAX: int = 2
+    # A document the question names by file name wins over the model's pick (fix 2).
+    RETRIEVE_NAMED_DOC_WINS: bool = True
+    # Exact ids in the question (INV-2025-54982, PRD-PC-7240) (fix 5): documents holding the id (in the
+    # asked period) join the scope when at most this many; passages holding the id go first.
+    RETRIEVE_EXACT_ID_MAX_DOCS: int = 3
+    RETRIEVE_EXACT_ID_MAX_PASSAGES: int = 3
     # Model picks the document a question is about (services/scope/doc_picker.py)
     DOC_PICKER_ENABLED: bool = True
     DOC_PICKER_MAX_CANDIDATES: int = 20
     DOC_PICKER_SEARCH_K: int = 20
+    # Candidate search for the picker: plain hybrid search + reranker (no query rewording, graph or
+    # sufficiency check). False = the full agentic query, as before (about 10-20 s slower).
+    DOC_PICKER_LIGHT_SEARCH: bool = True
+    # A question that names only a period (no report) searches across every report of that period and
+    # returns the report families as choices, instead of the model guessing one report.
+    DOC_PICKER_PERIOD_SEARCH_ALL: bool = True
     DOC_PICKER_TIMEOUT_SECONDS: float = 45.0
     # Output tokens for the per-passage entity/relationship extraction (knowledge graph)
     GRAPH_EXTRACTION_MAX_TOKENS: int = 2048
@@ -130,7 +144,9 @@ class Settings(BaseSettings):
     # mines entities from the query + newly discovered chunk text, then pulls
     # documents connected via those entities. 0 disables expansion entirely.
     MULTI_HOP_MAX_HOPS: int = 2
-    MULTI_HOP_MAX_RELATED_DOCS: int = 5
+    # 0 by default (23 Nov 2026): the expansion adds a model call per hop and documents the
+    # question did not ask about. Scope-checked either way.
+    MULTI_HOP_MAX_RELATED_DOCS: int = 0
     MULTI_HOP_PER_DOC_TOP_K: int = 5
 
     # ── Agentic RAG (Feature 1.1) — all default OFF/conservative ─

@@ -239,6 +239,8 @@ async def run(
                         retriever_service.graph_expanded_chunks,
                         working_query, merged,
                         document_types=document_types,
+                        allowed_doc_ids=(list(document_id)
+                                         if isinstance(document_id, (list, tuple, set)) else None),
                     )
                     for c in extra:
                         if c.chunk_id not in seen_ids:

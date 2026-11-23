@@ -98,7 +98,7 @@ class Hit(BaseModel):
     risk_level: Optional[str] = None
     image: Optional[HitImage] = None
     file_url: Optional[str] = None
-    added: Optional[str] = Field(None, description="'companion_table' when added next to the passage that refers to it.")
+    added: Optional[str] = Field(None, description="'companion_table' when added next to the passage that refers to it; 'figure_table' when added because its title, headers or row labels match the figures the question asks for; 'exact_id' when added because it holds an id the question writes.")
 
 
 class ScopeChoice(BaseModel):
@@ -209,6 +209,12 @@ async def _resolve_scope(req: "RetrieveRequest", allowed: list) -> tuple[Optiona
                                     req.previous_report_family)
     if rules and any(str(a).startswith("report ") for a in rules.get("applied") or []):
         return rules, "rules"                      # exact report id: no guessing needed
+    # A document the question names by its file name (two name words, a company name or one
+    # acronym such as "POSC") wins over the model's pick (23 Nov 2026, eval Q27: the model chose
+    # the Sell-In vs Sell-Through report for "the February 2026 POSC report").
+    if (settings.RETRIEVE_NAMED_DOC_WINS and rules
+            and any(str(a).startswith("document ") for a in rules.get("applied") or [])):
+        return rules, "rules"
     if req.report_family:
         fam = await asyncio.to_thread(_family_scope, req.report_family, allowed, rules)
         if fam:
@@ -259,6 +265,23 @@ async def retrieve(req: RetrieveRequest, principal: Principal = Depends(require_
                 search_ids = narrowed
                 named_document = any(str(a).startswith("document ") for a in scope_info.applied)
 
+    # 2b. Exact ids (fix 5): documents holding an id the question writes (in the asked period) join a
+    # narrowed scope when there are only a few — the picker may have chosen another report of that
+    # month that mentions the id only in passing.
+    ids = doc_scope.ids_in(req.query)
+    id_docs: list = []
+    if ids:
+        try:
+            id_docs = await asyncio.to_thread(P.exact_id_documents, ids, allowed,
+                                              doc_scope.periods_in(req.query))
+        except Exception as exc:
+            logger.warning("exact-id lookup failed: %s", exc)
+        extra = [d for d in id_docs if d not in set(search_ids)]
+        if extra and search_ids is not allowed:
+            search_ids = list(search_ids) + extra
+            named_document = False
+            scope_info.applied = list(scope_info.applied) + ["exact id " + ", ".join(ids[:3])]
+
     # 3a. Whole named short document.
     if req.full_document and named_document:
         full = await asyncio.to_thread(P.full_document_passages, search_ids)
@@ -274,7 +297,14 @@ async def retrieve(req: RetrieveRequest, principal: Principal = Depends(require_
         query=req.query, top_k=top_k, use_reranker=req.use_reranker,
         document_types=req.document_types, synthesize=False, allowed_doc_ids=search_ids,
     ))
-    passages = [_passage_from_citation(c) for c in qres.citations[:top_k]]
+    # Last guard (23 Nov 2026): never return a passage from a document outside the search scope, whatever
+    # a search stage did. "knowledge-graph" is the graph-facts passage, built from in-scope documents only.
+    scope_set = set(search_ids)
+    in_scope = [c for c in qres.citations if c.document_id in scope_set or c.document_id == "knowledge-graph"]
+    dropped = len(qres.citations) - len(in_scope)
+    if dropped:
+        logger.warning("retrieve: dropped %d passage(s) outside the search scope", dropped)
+    passages = [_passage_from_citation(c) for c in in_scope[:top_k]]
 
     # 4. Table repair + related tables (same documents only).
     try:
@@ -284,6 +314,14 @@ async def retrieve(req: RetrieveRequest, principal: Principal = Depends(require_
                 extra = await asyncio.to_thread(P.companion_tables, passages)
                 if extra:
                     passages = P.insert_after_callers(passages, extra)
+                figs = await asyncio.to_thread(P.figure_tables, req.query, passages)
+                if figs:
+                    passages = P.insert_after_callers(passages, figs)
+        if ids:
+            hits_id = await asyncio.to_thread(P.exact_id_passages, ids, search_ids,
+                                              id_docs, passages)
+            if hits_id:
+                passages = hits_id + passages
     except Exception as exc:  # post-processing must never fail the request
         logger.warning("passage post-processing failed: %s", exc)
 
