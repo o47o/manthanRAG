@@ -13,7 +13,7 @@ venv/
 # Data and model caches (mounted volumes, never in git)
 backend/local_storage/
 backend/docling_models/
-models/
+/models/
 logs/
 
 # Frontend
