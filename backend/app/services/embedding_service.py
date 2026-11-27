@@ -53,13 +53,15 @@ def embed_passages(texts: list[str]) -> np.ndarray:
     model = _get_model()
     prefixed = [PASSAGE_PREFIX + t for t in texts]
 
-    embeddings = model.encode(
-        prefixed,
-        batch_size=settings.EMBEDDING_BATCH_SIZE,
-        normalize_embeddings=True,
-        show_progress_bar=False,
-        convert_to_numpy=True,
-    )
+    from app.services.model_lock import model_guard
+    with model_guard():
+        embeddings = model.encode(
+            prefixed,
+            batch_size=settings.EMBEDDING_BATCH_SIZE,
+            normalize_embeddings=True,
+            show_progress_bar=False,
+            convert_to_numpy=True,
+        )
     return embeddings.astype(np.float32)
 
 
@@ -81,12 +83,14 @@ def embed_query(query: str) -> np.ndarray:
 
     model = _get_model()
     prefixed = QUERY_PREFIX + query
-    embedding = model.encode(
-        prefixed,
-        normalize_embeddings=True,
-        show_progress_bar=False,
-        convert_to_numpy=True,
-    )
+    from app.services.model_lock import model_guard
+    with model_guard():
+        embedding = model.encode(
+            prefixed,
+            normalize_embeddings=True,
+            show_progress_bar=False,
+            convert_to_numpy=True,
+        )
     result = embedding.astype(np.float32)
 
     if _cache_on:

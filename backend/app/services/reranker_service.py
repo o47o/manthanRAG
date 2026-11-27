@@ -59,7 +59,9 @@ def score_pairs(pairs: list) -> list:
     if not pairs:
         return []
     model = _get_reranker()
-    raw = model.predict(pairs, show_progress_bar=False)
+    from app.services.model_lock import model_guard
+    with model_guard():
+        raw = model.predict(pairs, show_progress_bar=False)
     return [float(s) for s in raw]
 
 
@@ -118,7 +120,7 @@ def _normalize_logits(raw_scores: list) -> list:
     return normalized
 
 
-def rerank(query: str, candidates: list, top_k: int = 5) -> list:
+def rerank(query: str, candidates: list, top_k: int = 5, max_candidates: int | None = None) -> list:
     """Re-rank candidates using BGE-reranker-large CrossEncoder.
 
     Falls back to batch-relative distance normalization on error so that the
@@ -136,12 +138,17 @@ def rerank(query: str, candidates: list, top_k: int = 5) -> list:
     # Only re-rank the closest candidates by vector distance. The remaining
     # tail is already low-similarity; scoring it on CPU just adds latency.
     # Candidates arrive sorted by distance from the retriever.
-    pool = candidates[:MAX_RERANK_CANDIDATES]
+    # max_candidates (N60): a pool already cut fairly per search is scored whole (bounded at 2x the
+    # usual cap) — a distance-ordered cut here would favour one search's passages again.
+    cap = min(max_candidates, 2 * MAX_RERANK_CANDIDATES) if max_candidates else MAX_RERANK_CANDIDATES
+    pool = candidates[:cap]
 
     try:
         model = _get_reranker()
         pairs = [(query, chunk.text) for chunk in pool]
-        raw_scores = model.predict(pairs, show_progress_bar=False)
+        from app.services.model_lock import model_guard
+        with model_guard():
+            raw_scores = model.predict(pairs, show_progress_bar=False)
 
         # Normalize logits batch-relative so the best match in this query always
         # reflects high relevance, regardless of absolute logit magnitude.

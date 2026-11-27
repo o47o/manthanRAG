@@ -81,7 +81,9 @@ def _rule_based_intent(query: str) -> dict:
     q = query.lower()
 
     def hit(kws):
-        return any(k in q for k in kws)
+        # N62 phase 3 (23 Nov 2026): whole words / phrases ("doi" matched inside "doing", "warrant" inside
+        # "warranty"); prefix words ending in a stem ("indemnif") still match their endings
+        return any(re.search(r"\b" + re.escape(k) + (r"\w*" if k.endswith(("if", "nt")) else r"\b"), q) for k in kws)
 
     # category -> minimal store set
     matched: dict[str, set[str]] = {}

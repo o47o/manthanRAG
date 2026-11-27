@@ -169,6 +169,14 @@ class Settings(BaseSettings):
     HYBRID_SEARCH_ENABLED: bool = True
     SPYDER_ENABLED: bool = True
     AGENTIC_MAX_LOOPS: int = 2
+    # Which questions the agentic search uses (20 Nov 2026, roadmap N60). The model's rewrite used to
+    # REPLACE the user's question for both searching and reranking — the right document was missed
+    # when the rewrite dropped the question's own words.
+    #   original — search and rerank with the user's question only (no rewrite call)
+    #   both     — user's question + the rewrites, each with its own share of the rerank pool,
+    #              reranked against the user's question
+    #   rewrite  — the old behaviour (rewrites only)
+    QUERY_REWRITE_MODE: str = "original"
     SPYDER_MIN_CONFIDENCE: float = 0.6
     HYBRID_RRF_K: int = 60
     # Run hybrid semantic+keyword retrieval in the CLASSIC (non-agentic) query

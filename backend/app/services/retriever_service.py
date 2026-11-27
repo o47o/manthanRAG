@@ -41,11 +41,12 @@ def _select_stores(document_types, use_intent: bool, intent: dict | None) -> dic
             "table": "financial" in document_types,
         }
     if use_intent and intent and intent.get("confidence", 0.0) >= INTENT_CONFIDENCE_THRESHOLD:
-        stores = set(intent.get("stores") or ALL_STORE_KEYS)
-        # Both stores hold ordinary document text: the loader files a document's text in the
-        # research store when it classifies the document as research, which routing cannot
-        # know. A hint that names one of them searches both.
-        if settings.RETRIEVE_TEXT_STORES_TOGETHER and stores & _TEXT_STORES:
+        # Routing ADDS stores, never drops the general text store (platform N62 phase 3): every
+        # document's text lives there; one word ("breach" -> clause store only) used to hide it.
+        stores = set(intent.get("stores") or ALL_STORE_KEYS) | {"vector"}
+        # The research store holds ordinary document text too: the loader files a document's text
+        # there when it classifies the document as research, which routing cannot know.
+        if settings.RETRIEVE_TEXT_STORES_TOGETHER:
             stores |= _TEXT_STORES
         return {s: (s in stores) for s in ALL_STORE_KEYS}
     # No types, and intent absent or low-confidence → recall-safe: search all.

@@ -37,7 +37,7 @@ from typing import Optional, Callable, Awaitable
 from app.config import settings
 from app.services.agents import raven_agent, spyder_agent
 from app.services import hybrid_search_service, retriever_service
-from app.api.routes.query import _rank_chunks, _chunk_preview_for_stream  # reuse exactly
+from app.api.routes.query import _rank_chunks, _chunk_preview_for_stream, RERANK_PER_STORE_CAP  # reuse exactly
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +60,45 @@ def _with_table_store(store_hint, table_intent: str):
         return store_hint
     stores = list(dict.fromkeys(named + ["table", "vector"]))
     return {**store_hint, "stores": stores, "doc_types": None}
+
+
+def rewrite_mode() -> str:
+    m = str(getattr(settings, "QUERY_REWRITE_MODE", "original") or "original").strip().lower()
+    return m if m in ("original", "both", "rewrite") else "original"
+
+
+def search_queries(mode: str, query: str, working_query: str, sub_queries: list) -> list:
+    """The questions to search with (N60). 'rewrite' = the old behaviour (the rewrite replaced the
+    user's question); otherwise the user's own question always comes first."""
+    if mode == "rewrite":
+        return [working_query] + list(sub_queries or [])
+    if mode == "original":
+        return [query]
+    return list(dict.fromkeys([query, working_query] + list(sub_queries or [])))
+
+
+def fair_rank(rank_query: str, per_query: list, extra: list, top_k: int, use_reranker: bool,
+              per_store_cap: int) -> tuple:
+    """Each search keeps its own closest passages per store (distances from different questions
+    are not comparable — one shared cut let the rewrites crowd out the user's question), then the
+    union is reranked against `rank_query`. `extra` (graph passages) joins the pool uncut."""
+    from app.services import reranker_service
+    pool, seen = [], set()
+    for chunks in per_query:
+        for c in retriever_service.balanced_pool(chunks, per_store_cap=per_store_cap):
+            if c.chunk_id not in seen:
+                seen.add(c.chunk_id)
+                pool.append(c)
+    for c in extra or []:
+        if c.chunk_id not in seen:
+            seen.add(c.chunk_id)
+            pool.append(c)
+    if use_reranker:
+        try:
+            return reranker_service.rerank(rank_query, pool, top_k=top_k, max_candidates=len(pool)), len(pool)
+        except Exception as e:
+            logger.warning("Reranker error, falling back to RRF: %s", e)
+    return retriever_service.rrf_merge(pool)[:top_k], len(pool)
 
 
 async def run(
@@ -123,7 +162,13 @@ async def run(
     # ── Phase 1: RAVEN reframing ──────────────────────────────────────────────
     await _emit("raven", {"query": query})
 
-    raven_result = await raven_agent.reframe(query)
+    mode = rewrite_mode()
+    if mode == "original":
+        # N60: the user's question is searched as asked — no rewrite call (one model call saved)
+        raven_result = {"reframed": None, "sub_queries": [], "store_hint": None, "used_fallback": False,
+                        "skipped": "QUERY_REWRITE_MODE=original"}
+    else:
+        raven_result = await raven_agent.reframe(query)
     working_query = raven_result["reframed"] or query
     # Cap the fan-out: each sub-query costs a full hybrid retrieval (embed +
     # 8 threads + 8 pooled connections) — the memory-diet budget allows 2.
@@ -173,14 +218,15 @@ async def run(
         loops += 1
         await _emit("hybrid", {"loop": loops, "query": working_query})
 
-        # Build the set of all queries to fan out: primary + sub_queries
-        all_queries = [working_query]
-        if sub_queries:
-            all_queries += sub_queries
+        # N60: the user's question first (+ the rewrites in 'both' mode); 'rewrite' = old behaviour
+        # (a later loop searches SPYDER's reframed question as well)
+        all_queries = search_queries(mode if loops == 1 or mode == "rewrite" else "both",
+                                     query, working_query, sub_queries)
 
         # Fan out hybrid retrieve for each query (sync, offloaded to thread pool)
         seen_ids: set = set()
         merged: list = []
+        per_query: list = []          # each search's own results (fair pool, N60)
 
         for q in all_queries:
             try:
@@ -202,12 +248,14 @@ async def run(
                     chunks = await asyncio.to_thread(
                         retrieve, q, document_types, document_id, 15, True, store_hint, table_filters
                     )
+                per_query.append(list(chunks))
                 for c in chunks:
                     if c.chunk_id not in seen_ids:
                         seen_ids.add(c.chunk_id)
                         merged.append(c)
             except Exception as exc:
                 logger.warning("hybrid_retrieve failed for query %r: %s", q[:60], exc)
+        n_searched = len(merged)
 
         # Graph expansion (best-effort) — ONLY for entity-based queries. When
         # route_graphrag() classified the query as "local" it named an entity that
@@ -257,9 +305,16 @@ async def run(
         })
         if merged:
             try:
-                final_chunks, _pool_size = await asyncio.to_thread(
-                    _rank_chunks, working_query, merged, top_k, use_reranker
-                )
+                if mode == "rewrite":
+                    final_chunks, _pool_size = await asyncio.to_thread(
+                        _rank_chunks, working_query, merged, top_k, use_reranker
+                    )
+                else:
+                    # N60: fair pool per search, reranked against the USER's question
+                    final_chunks, _pool_size = await asyncio.to_thread(
+                        fair_rank, query, per_query, merged[n_searched:], top_k, use_reranker,
+                        RERANK_PER_STORE_CAP,
+                    )
             except Exception as exc:
                 logger.warning("_rank_chunks failed: %s", exc)
                 final_chunks = merged[:top_k]

@@ -1183,9 +1183,10 @@ def _get_table_bbox(table) -> Optional[BoundingBox]:
 # clearly a number (amount, percentage, signed, bracketed, optional currency / unit) — text
 # cells and anything ambiguous are left exactly as read.
 _CELL_JUNK = "�~:_'\"|`•*=;,."
+from app.services.currency import CODES_ALT as _CODES_ALT, SCALE_WORDS_ALT as _SCALE_ALT   # 23 Nov 2026
 _NUMERIC_CELL = re.compile(
-    r"^[-+−(]?\s?(?:[$€£₹¥]|USD|EUR|GBP|INR)?\s?\d[\d,]*(?:\.\d+)?\s?%?\)?"
-    r"(?:\s?(?:[kKmMbB]n?|bps|pp|x))?$")
+    rf"^[-+−(]?\s?(?:[$€£₹¥]|{_CODES_ALT})?\s?\d[\d,]*(?:\.\d+)?\s?%?\)?"
+    rf"(?:\s?(?:{_SCALE_ALT}))?$")
 
 
 def _clean_numeric_cell(text: str) -> str:

@@ -21,7 +21,9 @@ def test_candidate_needs_id_and_date_or_amount():
 def test_normalise_dates_and_numbers():
     assert rx.normalise_value("2025-06-20") == {"value": "2025-06-20", "date": "2025-06-20"}
     assert rx.normalise_value("20 June 2025")["date"] == "2025-06-20"
-    assert rx.normalise_value("05/03/2025")["date"] == "2025-03-05"          # day first
+    # N62 phase 4: an ambiguous d/m/y date is not guessed; the document's own dates (or RECORD_DATE_ORDER) decide
+    assert "date" not in rx.normalise_value("05/03/2025")
+    assert rx.normalise_value("05/03/2025", "DMY")["date"] == "2025-03-05"
     assert rx.normalise_value("USD 1,250.00") == {"value": "USD 1,250.00", "number": 1250.0, "unit": "USD"}
     assert rx.normalise_value("$99")["unit"] == "USD"
     assert rx.normalise_value("Completed") == {"value": "Completed"}

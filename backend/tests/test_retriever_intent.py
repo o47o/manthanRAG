@@ -15,7 +15,8 @@ def test_select_stores_from_intent():
     flags = _select_stores(None, use_intent=True,
                            intent={"stores": ["table"], "confidence": 0.9})
     assert flags["table"] is True
-    assert flags["vector"] is False and flags["clause"] is False and flags["research"] is False
+    # Routing adds stores and always keeps both text stores (vector + research)
+    assert flags["vector"] is True and flags["research"] is True and flags["clause"] is False
     assert "image" not in flags
 
 

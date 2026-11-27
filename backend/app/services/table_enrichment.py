@@ -29,13 +29,10 @@ logger = logging.getLogger(__name__)
 # currency
 # ---------------------------------------------------------------------------
 
-_CURRENCY_SYMBOL_TO_CODE = {
-    "$": "USD",
-    "€": "EUR",
-    "£": "GBP",
-    "₹": "INR",
-}
-_CURRENCY_CODES = ("USD", "EUR", "GBP", "INR")
+from app.services.currency import CODES as _SHARED_CODES, SYMBOL_TO_CODE as _SHARED_SYMBOLS   # 23 Nov 2026
+
+_CURRENCY_SYMBOL_TO_CODE = dict(_SHARED_SYMBOLS)
+_CURRENCY_CODES = _SHARED_CODES
 # Longest-match-first so e.g. "₹" isn't shadowed and codes are matched as whole
 # tokens (avoid matching "USD" inside an unrelated longer word).
 _CURRENCY_CODE_RE = re.compile(r"\b(" + "|".join(_CURRENCY_CODES) + r")\b")
@@ -95,6 +92,7 @@ _UNIT_HINTS: list[str] = [
     "usd millions", "usd billions", "usd thousands",
     "in millions", "in billions", "in thousands",
     "millions", "billions", "thousands",
+    "in lakhs", "in crores", "lakhs", "crores", "in '000",
     "per share", "%",
 ]
 

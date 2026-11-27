@@ -15,6 +15,8 @@ global_search(query, max_communities) -> dict
 """
 from __future__ import annotations
 
+import re
+
 import asyncio
 import logging
 from typing import Optional
@@ -38,6 +40,7 @@ _GLOBAL_CUES = {
     "smallest", "rank", "ranking",
 }
 
+_GLOBAL_CUE_RE = re.compile(r"\b(" + "|".join(sorted((re.escape(c) for c in _GLOBAL_CUES), key=len, reverse=True)) + r")\b")
 
 # Gemma decides whether a question actually WANTS the entity graph. The prior
 # heuristic — "does any noun-phrase in the query fuzzy-match an Entity node?" —
@@ -125,7 +128,8 @@ def route_graphrag(query: str) -> str:
         from app.services.entity_service import extract_query_entities as extract_entities, canonicalize
 
         query_lower = query.lower()
-        has_global_cue = any(cue in query_lower for cue in _GLOBAL_CUES)
+        # N62 phase 3 (23 Nov 2026): whole words — 'minutes' / 'almost' / 'stop' matched 'min' / 'most' / 'top'
+        has_global_cue = bool(_GLOBAL_CUE_RE.search(query_lower))
 
         # The former Gemma _is_entity_query gate routed nearly every question to
         # plain search (its prompt sent all value/definition/summary lookups

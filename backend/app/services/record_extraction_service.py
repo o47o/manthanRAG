@@ -5,10 +5,10 @@ After a document finishes loading, this reads its stored passages (vector_store 
 table_store tables), keeps the ones that look like they describe a business record (an
 ID-like token plus a date or an amount), and asks Gemma to list the records they describe:
 
-    {"p": 3, "record_type": "Sales order", "record_id": "SO-2025-11134",
-     "fields": {"booked_date": "2025-06-20", "requested_ship_date": "2025-02-16",
-                "customer": "Prabhat Systems Electronics Pvt. Ltd."},
-     "source_text": "Order SO-2025-11134 from … was booked on 2025-06-20 …", "confidence": 0.9}
+    {"p": 3, "record_type": "Purchase order", "record_id": "PO-2025-00123",
+     "fields": {"order_date": "2025-06-20", "due_date": "2025-07-16",
+                "supplier": "Acme Components Ltd."},
+     "source_text": "Order PO-2025-00123 to … was placed on 2025-06-20 …", "confidence": 0.9}
 
 Record types and field names are DYNAMIC: a core dictionary is suggested, the names already
 used in the same domain are offered for reuse, anything else is kept (snake_case).
@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 from datetime import date
@@ -42,7 +43,7 @@ logger = logging.getLogger(__name__)
 
 # ── Candidate filter ──────────────────────────────────────────────────────────
 
-# ID-like token: letters + digits, e.g. SO-2025-11134, INV-2026-57326, PO 450012, CASE-0042
+# ID-like token: letters + digits, e.g. PO-2025-00123, INV-2026-0042, PO 450012, CASE-0042
 _ID_RE = re.compile(r"\b[A-Z]{2,6}[-_/ ]?\d{3,}(?:[-_/][A-Z0-9]{2,})*\b")
 _MONTHS = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?"
 _DATE_RE = re.compile(
@@ -52,8 +53,9 @@ _DATE_RE = re.compile(
     rf"|\b{_MONTHS}\s+\d{{1,2}}(?:st|nd|rd|th)?,?\s+\d{{4}}\b",  # June 20, 2025
     re.IGNORECASE,
 )
-_CUR = r"(?:USD|EUR|INR|GBP|AUD|CAD|SGD|JPY|AED|CHF|Rs\.?|\$|€|£|₹)"
-_AMOUNT_RE = re.compile(rf"{_CUR}\s?-?\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s?(?:USD|EUR|INR|GBP)\b")
+from app.services.currency import CODES_ALT as _CODES_ALT   # one shared list (23 Nov 2026)
+_CUR = rf"(?:{_CODES_ALT}|Rs\.?|\$|€|£|₹)"
+_AMOUNT_RE = re.compile(rf"{_CUR}\s?-?\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s?(?:{_CODES_ALT})\b")
 _PLACEHOLDER_RE = re.compile(r"X{3,}|#{3,}|0{6,}|N{3,}", re.IGNORECASE)   # SO-XXXX template ids
 
 
@@ -89,8 +91,33 @@ _NUM_VALUE_RE = re.compile(
 )
 
 
-def parse_date(value: str) -> Optional[str]:
-    """ISO date for a value that looks like a date, else None. Day-first for d/m/y."""
+_NUM_DATE = re.compile(r"\b(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})\b")
+
+
+def infer_date_order(text: str) -> Optional[str]:
+    """'DMY' / 'MDY' when the document's own unambiguous dates show the order (a first part above 12 = day first, a
+    second part above 12 = month first), else None. N62 phase 4 (23 Nov 2026): day-first was assumed everywhere, so a
+    US document's 03/04/2026 became 3 April. RECORD_DATE_ORDER (DMY | MDY) fixes it for a whole organisation."""
+    fixed = (os.getenv("RECORD_DATE_ORDER") or "").strip().upper()
+    if fixed in ("DMY", "MDY"):
+        return fixed
+    dmy = mdy = 0
+    for a, b, _y in _NUM_DATE.findall(text or ""):
+        a, b = int(a), int(b)
+        if a > 12 >= b:
+            dmy += 1
+        elif b > 12 >= a:
+            mdy += 1
+    if dmy and not mdy:
+        return "DMY"
+    if mdy and not dmy:
+        return "MDY"
+    return None
+
+
+def parse_date(value: str, order: Optional[str] = None) -> Optional[str]:
+    """ISO date for a value that looks like a date, else None. A numeric d/m/y value whose order cannot be told (both
+    parts ≤ 12 and no order known for the document) is NOT guessed — it stays a written value without a date."""
     v = (value or "").strip()
     if not v or not _DATE_RE.search(v):
         return None
@@ -100,9 +127,18 @@ def parse_date(value: str) -> Optional[str]:
             return date(int(m[1]), int(m[2]), int(m[3])).isoformat()
         except ValueError:
             return None
+    num = _NUM_DATE.search(v)
+    if num:
+        a, b = int(num.group(1)), int(num.group(2))
+        if a > 12:
+            order = "DMY"
+        elif b > 12:
+            order = "MDY"
+        elif a != b and order not in ("DMY", "MDY"):
+            return None                                   # ambiguous — kept as written, not guessed
     try:
         from dateutil import parser as _dp
-        return _dp.parse(_DATE_RE.search(v).group(0), dayfirst=True, fuzzy=True).date().isoformat()
+        return _dp.parse(_DATE_RE.search(v).group(0), dayfirst=(order != "MDY"), fuzzy=True).date().isoformat()
     except Exception:
         return None
 
@@ -121,12 +157,15 @@ def parse_number(value: str) -> tuple[Optional[float], Optional[str]]:
     return n, unit
 
 
-def normalise_value(value) -> dict:
+def normalise_value(value, date_order: Optional[str] = None) -> dict:
     raw = str(value).strip() if value is not None else ""
     out: dict = {"value": raw[:300]}
-    iso = parse_date(raw)
+    iso = parse_date(raw, date_order)
     if iso:
         out["date"] = iso
+        return out
+    if _NUM_DATE.fullmatch(raw):
+        out["date_unclear"] = True                        # a date whose day / month order the document does not show
         return out
     n, unit = parse_number(raw)
     if n is not None:
@@ -204,7 +243,7 @@ def _parse_json_array(raw: str) -> list:
     return v if isinstance(v, list) else []
 
 
-def ground_records(items: list, batch: list[dict]) -> list[dict]:
+def ground_records(items: list, batch: list[dict], date_order: Optional[str] = None) -> list[dict]:
     """Keep only what the passage actually says (record_id and each value present)."""
     out = []
     for it in items:
@@ -227,7 +266,7 @@ def ground_records(items: list, batch: list[dict]) -> list[dict]:
             key = norm_key(name)
             if not key or val is None or isinstance(val, (dict, list)):
                 continue
-            nv = normalise_value(val)
+            nv = normalise_value(val, date_order)
             if not nv["value"] or not _in_text(nv["value"], nv.get("date"), psq):
                 continue
             fields.setdefault(key, nv)
@@ -375,6 +414,7 @@ def extract_for_document(document_id: str, dry_run: bool = False) -> dict:
 
     from app.services import gemma_client
     catalogue = _catalogue_for(document_id)
+    date_order = infer_date_order(" ".join(p["text"] for p in passages))
     found: list[dict] = []
     for batch in batches(cands, settings.RECORD_EXTRACTION_BATCH_CHARS):
         result["batches"] += 1
@@ -389,7 +429,7 @@ def extract_for_document(document_id: str, dry_run: bool = False) -> dict:
             result["failed_batches"] += 1
             logger.warning("[%s] record extraction batch failed: %s", document_id, exc)
             continue
-        found += ground_records(_parse_json_array(raw), batch)
+        found += ground_records(_parse_json_array(raw), batch, date_order)
 
     if result["failed_batches"] and result["failed_batches"] == result["batches"]:
         result["status"] = "failed"          # keep whatever records the document had before
