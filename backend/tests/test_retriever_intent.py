@@ -27,3 +27,25 @@ def test_select_stores_all_when_intent_disabled():
 def test_select_stores_all_when_no_intent_available():
     flags = _select_stores(None, use_intent=True, intent=None)
     assert all(flags[s] for s in ALL_STORE_KEYS)
+
+
+def test_select_stores_text_hint_also_searches_research():
+    flags = _select_stores(None, use_intent=True,
+                           intent={"stores": ["table", "vector"], "confidence": 0.9})
+    assert flags["vector"] is True and flags["research"] is True and flags["table"] is True
+    assert flags["clause"] is False
+
+
+def test_select_stores_research_hint_also_searches_text():
+    flags = _select_stores(None, use_intent=True,
+                           intent={"stores": ["research"], "confidence": 0.9})
+    assert flags["vector"] is True and flags["research"] is True
+    assert flags["table"] is False and flags["clause"] is False
+
+
+def test_select_stores_text_stores_together_can_be_switched_off(monkeypatch):
+    from app.services import retriever_service
+    monkeypatch.setattr(retriever_service.settings, "RETRIEVE_TEXT_STORES_TOGETHER", False)
+    flags = _select_stores(None, use_intent=True,
+                           intent={"stores": ["vector"], "confidence": 0.9})
+    assert flags["vector"] is True and flags["research"] is False

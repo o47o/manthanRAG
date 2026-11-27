@@ -148,6 +148,11 @@ def named_documents(prompt: str, docs: list) -> list:
     """Documents whose name the question spells out: at least _NAME_MIN_SHARE of the name words
     (and _NAME_MIN_WORDS of them) appear in the question. Only the best-scoring documents are kept
     (several years / copies of one report all stay; the period filter then picks the year)."""
+    return (_named_by_words(prompt, docs) or _named_by_proper_name(prompt, docs)
+            or _named_by_acronym(prompt, docs))
+
+
+def _named_by_words(prompt: str, docs: list) -> list:
     qwords = set(_words(prompt))
     if not qwords:
         return []
@@ -161,7 +166,7 @@ def named_documents(prompt: str, docs: list) -> list:
         if hits >= _NAME_MIN_WORDS and share >= _NAME_MIN_SHARE:
             scored.append((share, hits, d))
     if not scored:
-        return _named_by_proper_name(prompt, docs) or _named_by_acronym(prompt, docs)
+        return []
     best = max((s, h) for s, h, _ in scored)
     return [d for s, h, d in scored if (s, h) == best]
 
@@ -291,6 +296,10 @@ def match(scope: dict, docs: list) -> dict:
     by_name = False
     if not by_id and scope.get("text"):
         named = named_documents(scope["text"], cand)
+        if not named and scope.get("name_aliases"):
+            # Glossary (25 Nov 2026): the question says "OEE", the file says "Overall Equipment
+            # Effectiveness". Only terms the question spells out, only when it names no document.
+            named = _named_by_words(scope["text"] + " " + " ".join(scope["name_aliases"]), cand)
         if named:
             keep = {d["id"] for d in named}
             cand = [d for d in cand if d["id"] in keep]
@@ -436,12 +445,14 @@ def _topic_overlap(label: str, d: dict) -> bool:
 
 
 def resolve(prompt: str, allowed_doc_ids: Optional[list], family_hint: Optional[str] = None,
-            family_pref: Optional[str] = None, aria_files: Optional[list] = None) -> Optional[dict]:
+            family_pref: Optional[str] = None, aria_files: Optional[list] = None,
+            name_aliases: Optional[list] = None) -> Optional[dict]:
     """Scope for this question within the allowed documents, or None (nothing named / error).
     family_hint: the report family the user just picked; family_pref: the one picked earlier in
     this chat (applied silently when the question again leaves several kinds of report);
     aria_files: document file names ARIA gave as the source of its document intents (used only to
-    settle a choice between several kinds of report, never to widen the search)."""
+    settle a choice between several kinds of report, never to widen the search);
+    name_aliases: glossary names of terms the question spells out (document names only)."""
     scope = parse_question(prompt)
     # a document name can only be checked against the documents, so every question with text is
     # looked at (one query over the user's own document list)
@@ -454,9 +465,10 @@ def resolve(prompt: str, allowed_doc_ids: Optional[list], family_hint: Optional[
         return None
     scope["family_hint"], scope["family_pref"] = family_hint, family_pref
     scope["aria_files"] = list(aria_files or [])
+    scope["name_aliases"] = list(name_aliases or [])
     res = match(scope, docs)
     res["asked"] = {k: v for k, v in scope.items()
-                    if k not in ("text", "family_hint", "family_pref", "aria_files")}
+                    if k not in ("text", "family_hint", "family_pref", "aria_files", "name_aliases")}
     logger.info("doc_scope: asked=%s applied=%s fallbacks=%s docs=%d",
                 scope, res["applied"], res["fallbacks"], len(res["doc_ids"] or []))
     return res

@@ -1,10 +1,13 @@
 # Development image for THIS server only: the Manthan platform's RAG image already holds the
-# exact same Python packages (backend/requirements.txt is identical), so this adds only our code
+# same Python packages (plus snowballstemmer for the glossary), so this adds only our code
 # on top of it instead of a second 3 GB install. Customer images use backend/Dockerfile.
 ARG BASE_IMAGE=datamind-rag:latest
 FROM ${BASE_IMAGE}
 
-ENV HF_HOME=/models HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+ENV HF_HOME=/models HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 WIKI_VAULT_DIR=/data/wiki
+RUN pip install --no-cache-dir --no-deps snowballstemmer==2.2.0 \
+    && (command -v git || (apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*)) \
+    && mkdir -p /data/wiki
 WORKDIR /srv/manthan-rag
 COPY backend/ /srv/manthan-rag/
 RUN rm -f /srv/manthan-rag/.env && mkdir -p /srv/manthan-rag/docling_models /srv/manthan-rag/local_storage

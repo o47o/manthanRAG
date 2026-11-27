@@ -29,7 +29,7 @@ from app.api.auth import Principal, allowed_document_ids, effective_collections,
 from app.api.routes.query import QueryRequest, query_documents
 from app.config import settings
 from app.db.connection import get_db
-from app.services.scope import doc_picker, doc_scope, passages as P
+from app.services.scope import doc_picker, doc_scope, glossary, passages as P
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -64,6 +64,9 @@ class RetrieveRequest(BaseModel):
         default=None, description="Let the model pick the document(s). Default: the server setting DOC_PICKER_ENABLED.")
     add_related_tables: bool = Field(
         default=True, description="Add tables the found passages refer to but the search did not return.")
+    use_glossary: Optional[bool] = Field(
+        default=None, description="Use the approved glossary and its relationships. Default: the server setting "
+                                  "GLOSSARY_ENABLED; true cannot switch it on when the server has it off.")
     use_reranker: bool = True
     include_file_urls: bool = Field(
         default=False, description="Add short-lived signed URLs to the source file and images.")
@@ -118,11 +121,32 @@ class ScopeInfo(BaseModel):
         default_factory=list, description="Several kinds of report matched: ask the user, then resend with report_family.")
 
 
+class GlossaryRelation(BaseModel):
+    source: str
+    rel_type: str
+    target: str
+
+
+class GlossaryTerm(BaseModel):
+    term: str
+    definition: str
+    business_rules: str = ""
+    label: str = Field("", description="Collection(s) this meaning belongs to, when the term has several meanings.")
+    matched_by: Literal["stem", "semantic"]
+
+
+class GlossaryInfo(BaseModel):
+    terms: list[GlossaryTerm] = Field(default_factory=list, description="Approved terms the question matched.")
+    relations: list[GlossaryRelation] = Field(default_factory=list, description="Approved relationships of those terms.")
+    search_text: Optional[str] = Field(None, description="The search text, when glossary words were added to the question.")
+
+
 class RetrieveResponse(BaseModel):
     query: str
     mode: Literal["ranked", "full_document", "empty"]
     hits: list[Hit]
     scope: ScopeInfo = Field(default_factory=ScopeInfo)
+    glossary: Optional[GlossaryInfo] = Field(None, description="Approved glossary terms the question matched, if any.")
     total_candidates: int = 0
     stores_searched: list[str] = Field(default_factory=list)
     structured_result: Optional[dict] = None
@@ -190,6 +214,16 @@ def _hits(passages: list[dict], include_urls: bool) -> list[Hit]:
     return out
 
 
+def _glossary_info(found: Optional[dict]) -> Optional[GlossaryInfo]:
+    if not found:
+        return None
+    return GlossaryInfo(
+        terms=[GlossaryTerm(term=t["term"], definition=t["definition"], business_rules=t["business_rules"],
+                            label=t["label"], matched_by=t["match"]["method"]) for t in found["terms"]],
+        relations=[GlossaryRelation(**{k: u[k] for k in ("source", "rel_type", "target")})
+                   for u in found["relations"]["used"]])
+
+
 def _family_scope(family: str, allowed: list, rules: Optional[dict]) -> Optional[dict]:
     """The report kind the user picked: every document of that kind in scope, narrowed to the
     period the question asks for when any of them carries it."""
@@ -204,9 +238,10 @@ def _family_scope(family: str, allowed: list, rules: Optional[dict]) -> Optional
             "documents": [d["original_filename"] for d in docs][:20], "family": family, "choices": []}
 
 
-async def _resolve_scope(req: "RetrieveRequest", allowed: list) -> tuple[Optional[dict], str]:
+async def _resolve_scope(req: "RetrieveRequest", allowed: list,
+                         name_aliases: Optional[list] = None) -> tuple[Optional[dict], str]:
     rules = await asyncio.to_thread(doc_scope.resolve, req.query, allowed, req.report_family,
-                                    req.previous_report_family)
+                                    req.previous_report_family, None, name_aliases)
     if rules and any(str(a).startswith("report ") for a in rules.get("applied") or []):
         return rules, "rules"                      # exact report id: no guessing needed
     # A document the question names by its file name (two name words, a company name or one
@@ -242,12 +277,19 @@ async def retrieve(req: RetrieveRequest, principal: Principal = Depends(require_
     if not allowed:
         return RetrieveResponse(query=req.query, mode="empty", hits=[], took_ms=_took())
 
+    # Approved glossary terms the question matches (the key's collections only).
+    found = None
+    if req.use_glossary is not False:
+        found = await asyncio.to_thread(glossary.lookup, req.query, collections)
+    glossary_info = _glossary_info(found)
+
     # 2. Question scope, always inside the allowed list.
     scope_info = ScopeInfo()
     search_ids = allowed
     named_document = False
     if req.auto_scope:
-        res, picked_by = await _resolve_scope(req, allowed)
+        aliases = found["name_aliases"] if found and settings.GLOSSARY_NAME_MATCH else None
+        res, picked_by = await _resolve_scope(req, allowed, aliases)
         if res:
             allowed_set = set(allowed)
             narrowed = [d for d in (res.get("doc_ids") or []) if d in allowed_set]
@@ -288,13 +330,21 @@ async def retrieve(req: RetrieveRequest, principal: Principal = Depends(require_
         if full:
             return RetrieveResponse(query=req.query, mode="full_document",
                                     hits=_hits(full, req.include_file_urls), scope=scope_info,
+                                    glossary=glossary_info,
                                     total_candidates=len(full),
                                     stores_searched=sorted({p["store_type"] for p in full}), took_ms=_took())
 
     # 3b. Ranked retrieval inside the scope.
     top_k = min(req.top_k, settings.RETRIEVE_MAX_TOP_K)
+    # Official and related words help FIND documents; inside documents the question already
+    # narrowed to they only blur the search (same rule as the platform's raven_node).
+    search_text = req.query
+    if found and search_ids is allowed:
+        search_text = glossary.expand_query(req.query, found)
+        if search_text != req.query:
+            glossary_info.search_text = search_text
     qres = await query_documents(QueryRequest(
-        query=req.query, top_k=top_k, use_reranker=req.use_reranker,
+        query=search_text, top_k=top_k, use_reranker=req.use_reranker,
         document_types=req.document_types, synthesize=False, allowed_doc_ids=search_ids,
     ))
     # Last guard (23 Nov 2026): never return a passage from a document outside the search scope, whatever
@@ -331,6 +381,7 @@ async def retrieve(req: RetrieveRequest, principal: Principal = Depends(require_
         mode="ranked",
         hits=_hits(passages, req.include_file_urls),
         scope=scope_info,
+        glossary=glossary_info,
         total_candidates=int(stats.get("total_retrieved") or 0),
         stores_searched=sorted(stats.get("stores_searched") or []),
         structured_result=qres.structured_result,

@@ -69,6 +69,11 @@ services:
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
     ports:
       - "${API_BIND:-127.0.0.1}:${API_PORT:-8000}:8000"
+    volumes:
+      - models:/models
+      - docling_models:/app/docling_models
+      - storage:/app/local_storage
+      - wiki:/data/wiki                      # glossary and ontology pages (own git history)
     depends_on:
       redis: { condition: service_healthy }
     healthcheck:
@@ -134,5 +139,6 @@ volumes:
   models:
   docling_models:
   storage:
+  wiki:
   redis_data:
   neo4j_data:

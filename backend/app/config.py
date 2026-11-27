@@ -52,6 +52,20 @@ class Settings(BaseSettings):
     # asked period) join the scope when at most this many; passages holding the id go first.
     RETRIEVE_EXACT_ID_MAX_DOCS: int = 3
     RETRIEVE_EXACT_ID_MAX_PASSAGES: int = 3
+    # A store hint that names the text store or the research store searches both (Manufacturing fix 1).
+    RETRIEVE_TEXT_STORES_TOGETHER: bool = True
+    # Glossary and ontology (app/wiki_vault, services/scope/glossary.py). Approved terms only.
+    GLOSSARY_ENABLED: bool = True
+    # Aliases of terms the question spells out also help recognise a named document (OEE report =
+    # "Overall_Equipment_Effectiveness_Report…"), only when the plain words name none.
+    GLOSSARY_NAME_MATCH: bool = True
+    GLOSSARY_MAX_TERMS: int = 3
+    # Similarity cut-offs are specific to the embedding model (measured for intfloat/e5-large-v2).
+    GLOSSARY_VEC_THRESHOLD: float = 0.80
+    GLOSSARY_VEC_BAND: float = 0.03
+    ONTOLOGY_MAX_EXPAND: int = 6
+    ONTOLOGY_MAX_RULES: int = 3
+    ONTOLOGY_MAX_CONTRA: int = 2
     # Model picks the document a question is about (services/scope/doc_picker.py)
     DOC_PICKER_ENABLED: bool = True
     DOC_PICKER_MAX_CANDIDATES: int = 20

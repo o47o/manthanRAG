@@ -64,6 +64,10 @@ async def lifespan(app: FastAPI):
     except Exception as _rr_exc:
         logger.warning("Reranker warmup failed (non-fatal): %s", _rr_exc)
 
+    # Glossary term vectors (background; a question never waits for them).
+    from app.services.scope import glossary
+    glossary.warm()
+
     # Ensure Neo4j GraphRAG schema (constraints + indexes) on startup.
     # Idempotent: no-op when graph is disabled or unavailable.
     if settings.NEO4J_ENABLED:

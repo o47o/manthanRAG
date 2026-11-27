@@ -21,6 +21,7 @@ RETRIEVAL_TOP_K_PER_STORE = 15
 # was cross-stored into vector/table/clause/document by store_image_derived_chunks
 # and is retrieved from those stores instead.
 ALL_STORE_KEYS = ["vector", "clause", "research", "table"]
+_TEXT_STORES = {"vector", "research"}
 
 # Below this intent confidence we don't trust the narrowed store set — search all
 # stores instead (recall-safe). At/above it, honor the intent's minimal set so a
@@ -41,6 +42,11 @@ def _select_stores(document_types, use_intent: bool, intent: dict | None) -> dic
         }
     if use_intent and intent and intent.get("confidence", 0.0) >= INTENT_CONFIDENCE_THRESHOLD:
         stores = set(intent.get("stores") or ALL_STORE_KEYS)
+        # Both stores hold ordinary document text: the loader files a document's text in the
+        # research store when it classifies the document as research, which routing cannot
+        # know. A hint that names one of them searches both.
+        if settings.RETRIEVE_TEXT_STORES_TOGETHER and stores & _TEXT_STORES:
+            stores |= _TEXT_STORES
         return {s: (s in stores) for s in ALL_STORE_KEYS}
     # No types, and intent absent or low-confidence → recall-safe: search all.
     return {s: True for s in ALL_STORE_KEYS}
